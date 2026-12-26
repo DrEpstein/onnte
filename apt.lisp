@@ -151,7 +151,7 @@
   (ignore-errors (delete-file dst))
   (let ((proc (handler-case
                   (sb-ext:run-program "curl"
-                                      (list "-fsSL" "--max-time" "120" "-o" dst url)
+                                      (list "-fsSL" "--connect-timeout" "20" "--speed-limit" "1" "--speed-time" "60" "-o" dst url)
                                       :search t
                                       :output nil
                                       :error nil
@@ -174,13 +174,11 @@
     (= (sb-ext:process-exit-code proc) 0)))
 
 (defun verify-sha256 (path expected)
-  (when (or (null expected) (= (length expected) 0))
-    (return-from verify-sha256 t))
-  (let ((out (run-capture "sha256sum" (list path))))
-    (unless out (return-from verify-sha256 t))
-    (let* ((sp (position #\Space out))
-           (got (if sp (subseq out 0 sp) out)))
-      (string-equal got expected))))
+  (when (and expected (> (length expected) 0))
+    (let ((out (run-capture "sha256sum" (list path))))
+      (when out
+        (let ((sp (position #\Space out)))
+          (string-equal (if sp (subseq out 0 sp) out) expected))))))
 
 (defun sync-index (mirrors cache-dir suite comp arch)
   (let ((tmp-idx (format nil "~A/apt-Packages.tmp" cache-dir))
@@ -204,7 +202,8 @@
                    (pbase (floor (* (1- mi) 85) total-mirrors))
                    (pspan (max 5 (floor 80 total-mirrors))))
               (emit-info (format nil "fetching ~A" url))
-              (when (download-with-progress url gz (format nil "~A/~A" su comp) 0 pbase pspan)
+              (when (and (download-with-progress url gz (format nil "~A/~A" su comp) 0 pbase pspan)
+                         (= (run "gzip" (list "-t" gz) :output nil :error-out nil) 0))
                 (emit-prog (min 90 (+ pbase pspan)) (format nil "decompressing ~A" su))
                 (with-open-file (out tmp-idx
                                      :direction :output
@@ -221,7 +220,8 @@
     (when (= ok-count 0)
       (ignore-errors (delete-file tmp-idx))
       (return-from sync-index nil))
-    (rename-file tmp-idx idx)
+    (unless (= (run "mv" (list "-f" tmp-idx idx) :output nil) 0)
+      (return-from sync-index nil))
     (emit-info (format nil "synced ~D mirror index(es)" ok-count))
     idx))
 
