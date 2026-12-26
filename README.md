@@ -43,7 +43,8 @@ sudo nnt ./oep +modular
 sudo nnt ./config +modular
 sudo nnt ./tui +modular
 
-sudo nnt [https://deb.debian.org/debian](https://deb.debian.org/debian) +mirror
+sudo nnt https://raw.githubusercontent.com/DrEpstein/onnte-repo/main +mirror
+sudo nnt https://deb.debian.org/debian +mirror
 sudo nnt update
 ```
 
