@@ -9,16 +9,21 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#define OEP_HDR_SIZE   40
-#define OEP_ENT_SIZE   15
-#define OEP_MAGIC      "OEP1"
-#define FNV_OFFSET     14695981039346656037ULL
-#define FNV_PRIME      1099511628211ULL
-#define MAX_NAME_LEN   128
-#define MAX_VER_LEN    128
-#define MAX_DESC_LEN   512
+#define OEP_HDR_SIZE    40
+#define OEP_ENT_SIZE    15
+#define OEP_MAGIC       "OEP1"
+#define OEP_INDEX_NAME  "OEPINDEX"
+#define OEP_INDEX_HDR   "# oep-index v1"
+#define FNV_OFFSET      14695981039346656037ULL
+#define FNV_PRIME       1099511628211ULL
+#define MAX_NAME_LEN    128
+#define MAX_VER_LEN     128
+#define MAX_DESC_LEN    512
+#define MAX_URL_LEN     1024
+#define INDEX_LINE_MAX  2048
 
 typedef struct {
     uint32_t flags;
@@ -87,6 +92,35 @@ static void copy_str(char *dst, size_t dst_sz, const char *src) {
     dst[n] = '\0';
 }
 
+static void trim_nl(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = '\0';
+}
+
+static int has_suffix(const char *s, const char *suf) {
+    size_t ls = strlen(s);
+    size_t lf = strlen(suf);
+    if (ls < lf) return 0;
+    return strcmp(s + ls - lf, suf) == 0;
+}
+
+static int is_local_target(const char *target) {
+    return has_suffix(target, ".oep") || strchr(target, '/') != NULL;
+}
+
+static int bad_meta_str(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '|' || *p == '\n' || *p == '\r') return 1;
+    }
+    return 0;
+}
+
+static void sanitize_desc(char *s) {
+    for (char *p = s; *p; p++) {
+        if (*p == '|' || *p == '\n' || *p == '\r') *p = ' ';
+    }
+}
+
 static int join_path(char *dst, size_t dst_sz, const char *a, const char *b) {
     size_t la = strlen(a);
     size_t lb = strlen(b);
@@ -113,6 +147,45 @@ static int valid_rel_path(const char *p, size_t len) {
         if (i < len) i++;
     }
     return 1;
+}
+
+static int valid_url(const char *u) {
+    if (!u || !u[0]) return 0;
+    if (strncmp(u, "https://", 8) != 0 && strncmp(u, "http://", 7) != 0) return 0;
+    for (const unsigned char *p = (const unsigned char *)u; *p; p++) {
+        if (*p <= 32 || *p >= 127 || *p == '|' || *p == '"' || *p == '\'') return 0;
+    }
+    return 1;
+}
+
+static int parse_dec_u64(const char *s, uint64_t *out) {
+    if (!s || !s[0]) return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int parse_hex_u64(const char *s, uint64_t *out) {
+    if (!s || !s[0]) return -1;
+    size_t len = strlen(s);
+    if (len > 16) return -1;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 16);
+    if (errno != 0 || end == s || *end != '\0') return -1;
+    *out = (uint64_t)v;
+    return 0;
 }
 
 static int mkdir_p(const char *path, mode_t mode) {
@@ -179,6 +252,57 @@ static int write_hashed(int fd, const void *buf, size_t len, uint64_t *hash, uin
     *hash = fnv_update(*hash, buf, len);
     *size += (uint64_t)len;
     return 0;
+}
+
+static int run_dl(const char *url, const char *out_path, int quiet) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (quiet) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) {
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                close(dn);
+            }
+        }
+        char *c_argv[] = {
+            "curl", "-fsSL", "--max-time", "30",
+            "-o", (char *)out_path, "--", (char *)url, NULL
+        };
+        execvp("curl", c_argv);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
+    if (!(WIFEXITED(st) && WEXITSTATUS(st) == 127)) return -1;
+
+    pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (quiet) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) {
+                dup2(dn, STDOUT_FILENO);
+                dup2(dn, STDERR_FILENO);
+                close(dn);
+            }
+        }
+        char *w_argv[] = {
+            "wget", "-q", "-T", "30",
+            "-O", (char *)out_path, "--", (char *)url, NULL
+        };
+        execvp("wget", w_argv);
+        _exit(127);
+    }
+    st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
 static int pack_rec(const char *src_root,
@@ -340,6 +464,10 @@ static int do_pack(const char *src_dir,
         fputs("oep: invalid metadata length\n", stderr);
         return 1;
     }
+    if (bad_meta_str(name) || bad_meta_str(ver)) {
+        fputs("oep: invalid characters in name or version\n", stderr);
+        return 1;
+    }
 
     int out_fd = open(out_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
@@ -384,7 +512,7 @@ static int do_pack(const char *src_dir,
     put_u16(hbuf + 36, (uint16_t)dlen);
     put_u16(hbuf + 38, 0);
 
-    if (lseek(out_fd, 0, SEEK_SET) != 0 || write_all(out_fd, hbuf, OEP_HDR_SIZE) != 0) {
+    if (lseek(out_fd, 0, SEEK_SET) < 0 || write_all(out_fd, hbuf, OEP_HDR_SIZE) != 0) {
         close(out_fd);
         unlink(out_path);
         return 1;
@@ -413,7 +541,7 @@ static int read_header_and_meta(int fd,
     *file_size = (uint64_t)st.st_size;
 
     uint8_t hbuf[OEP_HDR_SIZE];
-    if (lseek(fd, 0, SEEK_SET) != 0 || read_all(fd, hbuf, OEP_HDR_SIZE) != 0) return -1;
+    if (lseek(fd, 0, SEEK_SET) < 0 || read_all(fd, hbuf, OEP_HDR_SIZE) != 0) return -1;
     if (memcmp(hbuf, OEP_MAGIC, 4) != 0) return -1;
 
     hdr->flags = get_u32(hbuf + 4);
@@ -462,6 +590,22 @@ static int verify_payload_hash(int fd, const oep_hdr_t *hdr, int show_prog) {
         }
     }
     return hash == hdr->payload_hash ? 0 : -1;
+}
+
+static int verify_oep_file(const char *path, int has_expected, uint64_t expected_hash) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    oep_hdr_t hdr;
+    char name[MAX_NAME_LEN], ver[MAX_VER_LEN], desc[MAX_DESC_LEN];
+    uint64_t file_size = 0;
+    int ok = 0;
+    if (read_header_and_meta(fd, &hdr, name, ver, desc, &file_size) == 0 &&
+        (!has_expected || hdr.payload_hash == expected_hash) &&
+        verify_payload_hash(fd, &hdr, 0) == 0) {
+        ok = 1;
+    }
+    close(fd);
+    return ok ? 0 : -1;
 }
 
 static void free_dirs(dir_mod_t *dirs, size_t len) {
@@ -628,7 +772,284 @@ static int do_inspect(const char *path) {
     return hash_ok ? 0 : 1;
 }
 
-static int do_unpack_cmd(const char *path, const char *dst, int show_prog, char *out_ver) {
+static int do_index(const char *dir_path, const char *base_arg) {
+    char base[MAX_URL_LEN];
+    copy_str(base, sizeof(base), base_arg ? base_arg : "");
+    size_t blen = strlen(base);
+    while (blen > 0 && base[blen - 1] == '/') base[--blen] = '\0';
+
+    DIR *d = opendir(dir_path);
+    if (!d) {
+        perror("oep: opendir");
+        return 1;
+    }
+
+    puts(OEP_INDEX_HDR);
+    struct dirent *ent;
+    int rc = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (!has_suffix(ent->d_name, ".oep")) continue;
+        char full[PATH_MAX];
+        if (join_path(full, sizeof(full), dir_path, ent->d_name) != 0) {
+            rc = 1;
+            break;
+        }
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+
+        int fd = open(full, O_RDONLY);
+        if (fd < 0) {
+            perror("oep: open");
+            rc = 1;
+            break;
+        }
+        oep_hdr_t hdr;
+        char name[MAX_NAME_LEN], ver[MAX_VER_LEN], desc[MAX_DESC_LEN];
+        uint64_t file_size = 0;
+        if (read_header_and_meta(fd, &hdr, name, ver, desc, &file_size) != 0 ||
+            verify_payload_hash(fd, &hdr, 0) != 0) {
+            fprintf(stderr, "oep: corrupt package '%s'\n", full);
+            close(fd);
+            rc = 1;
+            break;
+        }
+        close(fd);
+
+        if (bad_meta_str(name) || bad_meta_str(ver) || bad_meta_str(ent->d_name)) {
+            fprintf(stderr, "oep: invalid index characters in '%s'\n", full);
+            rc = 1;
+            break;
+        }
+        sanitize_desc(desc);
+
+        char url[MAX_URL_LEN];
+        if (base[0] && strcmp(base, "-") != 0) {
+            int n = snprintf(url, sizeof(url), "%s/%s", base, ent->d_name);
+            if (n < 0 || (size_t)n >= sizeof(url)) {
+                rc = 1;
+                break;
+            }
+        } else {
+            copy_str(url, sizeof(url), ent->d_name);
+        }
+        printf("%s|%s|%llu|%016llx|%s|%s\n",
+               name, ver,
+               (unsigned long long)file_size,
+               (unsigned long long)hdr.payload_hash,
+               url, desc);
+    }
+    closedir(d);
+    return rc;
+}
+
+static int parse_index_line(char *line,
+                            char *name, size_t nsz,
+                            char *ver, size_t vsz,
+                            uint64_t *size_out,
+                            uint64_t *hash_out,
+                            char *url, size_t usz,
+                            char *desc, size_t dsz) {
+    char *f1 = line;
+    char *f2 = strchr(f1, '|');
+    if (!f2) return -1;
+    *f2++ = '\0';
+    char *f3 = strchr(f2, '|');
+    if (!f3) return -1;
+    *f3++ = '\0';
+    char *f4 = strchr(f3, '|');
+    if (!f4) return -1;
+    *f4++ = '\0';
+    char *f5 = strchr(f4, '|');
+    if (!f5) return -1;
+    *f5++ = '\0';
+    char *f6 = strchr(f5, '|');
+    if (f6) *f6++ = '\0';
+    else f6 = "";
+
+    if (!f1[0] || !f2[0] || !f5[0]) return -1;
+    uint64_t sz = 0, h = 0;
+    if (parse_dec_u64(f3, &sz) != 0) return -1;
+    if (parse_hex_u64(f4, &h) != 0) return -1;
+
+    copy_str(name, nsz, f1);
+    copy_str(ver, vsz, f2);
+    *size_out = sz;
+    *hash_out = h;
+    copy_str(url, usz, f5);
+    copy_str(desc, dsz, f6);
+    return 0;
+}
+
+static int resolve_index_url(const char *mirror_base, const char *raw_url, char *out, size_t out_sz) {
+    if (strncmp(raw_url, "https://", 8) == 0 || strncmp(raw_url, "http://", 7) == 0) {
+        if (!valid_url(raw_url) || strlen(raw_url) >= out_sz) return -1;
+        copy_str(out, out_sz, raw_url);
+        return 0;
+    }
+    const char *rel = raw_url;
+    while (*rel == '/') rel++;
+    if (!valid_rel_path(rel, strlen(rel))) return -1;
+    int n = snprintf(out, out_sz, "%s/%s", mirror_base, rel);
+    if (n < 0 || (size_t)n >= out_sz) return -1;
+    return valid_url(out) ? 0 : -1;
+}
+
+static const char *get_cache_dir(void) {
+    const char *c = getenv("NNT_CACHE");
+    return (c && c[0]) ? c : "/tmp/nnt-oep-cache";
+}
+
+static int do_update(void) {
+    const char *mir_file = getenv("NNT_MIRRORS");
+    if (!mir_file || !mir_file[0]) return 2;
+    FILE *mfp = fopen(mir_file, "r");
+    if (!mfp) return 2;
+
+    const char *cache = get_cache_dir();
+    if (mkdir_p(cache, 0755) != 0) {
+        fclose(mfp);
+        return 1;
+    }
+
+    char idx_path[PATH_MAX], tmp_path[PATH_MAX], part_path[PATH_MAX];
+    if (join_path(idx_path, sizeof(idx_path), cache, "oep-index") != 0 ||
+        join_path(tmp_path, sizeof(tmp_path), cache, "oep-index.tmp") != 0 ||
+        join_path(part_path, sizeof(part_path), cache, "oep-index.part") != 0) {
+        fclose(mfp);
+        return 1;
+    }
+
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) {
+        fclose(mfp);
+        return 1;
+    }
+    fprintf(out, "%s\n", OEP_INDEX_HDR);
+
+    emit_prog(10, "scanning mirrors for oep index");
+    char line[INDEX_LINE_MAX];
+    int ok = 0;
+
+    while (fgets(line, sizeof(line), mfp)) {
+        trim_nl(line);
+        if (!line[0] || line[0] == '#') continue;
+        size_t mlen = strlen(line);
+        while (mlen > 0 && line[mlen - 1] == '/') line[--mlen] = '\0';
+        if (!valid_url(line)) continue;
+
+        char idx_url[MAX_URL_LEN];
+        int n = snprintf(idx_url, sizeof(idx_url), "%s/%s", line, OEP_INDEX_NAME);
+        if (n < 0 || (size_t)n >= sizeof(idx_url)) continue;
+
+        unlink(part_path);
+        if (run_dl(idx_url, part_path, 1) != 0) {
+            unlink(part_path);
+            continue;
+        }
+
+        FILE *pfp = fopen(part_path, "r");
+        if (!pfp) {
+            unlink(part_path);
+            continue;
+        }
+
+        char pline[INDEX_LINE_MAX];
+        if (!fgets(pline, sizeof(pline), pfp)) {
+            fclose(pfp);
+            unlink(part_path);
+            continue;
+        }
+        trim_nl(pline);
+        if (strcmp(pline, OEP_INDEX_HDR) != 0) {
+            fclose(pfp);
+            unlink(part_path);
+            continue;
+        }
+
+        int added = 0;
+        while (fgets(pline, sizeof(pline), pfp)) {
+            trim_nl(pline);
+            if (!pline[0] || pline[0] == '#') continue;
+            char name[MAX_NAME_LEN], ver[MAX_VER_LEN], raw_url[MAX_URL_LEN], desc[MAX_DESC_LEN];
+            char full_url[MAX_URL_LEN];
+            uint64_t sz = 0, h = 0;
+            if (parse_index_line(pline, name, sizeof(name), ver, sizeof(ver),
+                                 &sz, &h, raw_url, sizeof(raw_url), desc, sizeof(desc)) != 0) {
+                continue;
+            }
+            if (resolve_index_url(line, raw_url, full_url, sizeof(full_url)) != 0) continue;
+            fprintf(out, "%s|%s|%llu|%016llx|%s|%s\n",
+                    name, ver, (unsigned long long)sz, (unsigned long long)h, full_url, desc);
+            added++;
+        }
+        fclose(pfp);
+        unlink(part_path);
+        ok++;
+        printf("INFO synced oep mirror %s (%d pkg)\n", line, added);
+        fflush(stdout);
+    }
+    fclose(mfp);
+
+    if (fclose(out) != 0 || ok == 0) {
+        unlink(tmp_path);
+        if (ok == 0) {
+            puts("INFO no oep mirrors found");
+            fflush(stdout);
+            return 2;
+        }
+        return 1;
+    }
+
+    if (rename(tmp_path, idx_path) != 0) {
+        unlink(tmp_path);
+        return 1;
+    }
+    printf("INFO synced %d oep mirror(s)\n", ok);
+    emit_prog(100, "done");
+    return 0;
+}
+
+static int lookup_index(const char *target,
+                        char *ver_out,
+                        uint64_t *size_out,
+                        uint64_t *hash_out,
+                        char *url_out) {
+    char idx_path[PATH_MAX];
+    if (join_path(idx_path, sizeof(idx_path), get_cache_dir(), "oep-index") != 0) return -1;
+    FILE *fp = fopen(idx_path, "r");
+    if (!fp) return -1;
+
+    char line[INDEX_LINE_MAX];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        trim_nl(line);
+        if (!line[0] || line[0] == '#') continue;
+        char name[MAX_NAME_LEN], ver[MAX_VER_LEN], url[MAX_URL_LEN], desc[MAX_DESC_LEN];
+        uint64_t sz = 0, h = 0;
+        if (parse_index_line(line, name, sizeof(name), ver, sizeof(ver),
+                             &sz, &h, url, sizeof(url), desc, sizeof(desc)) != 0) {
+            continue;
+        }
+        if (strcmp(name, target) == 0) {
+            if (!valid_url(url)) continue;
+            copy_str(ver_out, MAX_VER_LEN, ver);
+            *size_out = sz;
+            *hash_out = h;
+            copy_str(url_out, MAX_URL_LEN, url);
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return found ? 0 : -1;
+}
+
+static int do_unpack_cmd(const char *path,
+                         const char *dst,
+                         int show_prog,
+                         char *out_ver,
+                         int has_expected,
+                         uint64_t expected_hash) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         perror("oep: open");
@@ -642,7 +1063,8 @@ static int do_unpack_cmd(const char *path, const char *dst, int show_prog, char 
         close(fd);
         return 1;
     }
-    if (verify_payload_hash(fd, &hdr, show_prog) != 0) {
+    if ((has_expected && hdr.payload_hash != expected_hash) ||
+        verify_payload_hash(fd, &hdr, show_prog) != 0) {
         fputs("oep: checksum mismatch\n", stderr);
         close(fd);
         return 1;
@@ -655,6 +1077,51 @@ static int do_unpack_cmd(const char *path, const char *dst, int show_prog, char 
     close(fd);
     if (out_ver) copy_str(out_ver, MAX_VER_LEN, ver);
     return 0;
+}
+
+static int do_install_target(const char *target, const char *stage, char *out_ver) {
+    if (is_local_target(target)) {
+        return do_unpack_cmd(target, stage, 1, out_ver, 0, 0);
+    }
+
+    char ver[MAX_VER_LEN], url[MAX_URL_LEN];
+    uint64_t sz = 0, expected_hash = 0;
+    if (lookup_index(target, ver, &sz, &expected_hash, url) != 0) {
+        fprintf(stderr, "oep: package '%s' not found in oep-index\n", target);
+        return 1;
+    }
+
+    char pool_dir[PATH_MAX], cache_file[PATH_MAX], tmp_file[PATH_MAX], fname[32];
+    if (join_path(pool_dir, sizeof(pool_dir), get_cache_dir(), "oep-pool") != 0 ||
+        mkdir_p(pool_dir, 0755) != 0) {
+        fputs("oep: cannot create pool cache directory\n", stderr);
+        return 1;
+    }
+    snprintf(fname, sizeof(fname), "%016llx.oep", (unsigned long long)expected_hash);
+    if (join_path(cache_file, sizeof(cache_file), pool_dir, fname) != 0) return 1;
+    snprintf(fname, sizeof(fname), "%016llx.oep.tmp", (unsigned long long)expected_hash);
+    if (join_path(tmp_file, sizeof(tmp_file), pool_dir, fname) != 0) return 1;
+
+    if (verify_oep_file(cache_file, 1, expected_hash) != 0) {
+        emit_prog(10, "downloading package");
+        unlink(tmp_file);
+        if (run_dl(url, tmp_file, 0) != 0) {
+            unlink(tmp_file);
+            fprintf(stderr, "oep: download failed for '%s'\n", target);
+            return 1;
+        }
+        if (verify_oep_file(tmp_file, 1, expected_hash) != 0) {
+            unlink(tmp_file);
+            fputs("oep: downloaded package failed checksum check\n", stderr);
+            return 1;
+        }
+        if (rename(tmp_file, cache_file) != 0) {
+            unlink(tmp_file);
+            return 1;
+        }
+    }
+
+    return do_unpack_cmd(cache_file, stage, 1, out_ver, 1, expected_hash);
 }
 
 static int do_resolve(void) {
@@ -672,23 +1139,34 @@ static int do_resolve(void) {
         size_t len = strlen(p);
         while (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
         if (len > 0) {
-            int fd = open(p, O_RDONLY);
-            if (fd < 0) {
-                fprintf(stderr, "oep: cannot open '%s'\n", p);
-                rc = 1;
-                break;
-            }
-            oep_hdr_t hdr;
-            char name[MAX_NAME_LEN], ver[MAX_VER_LEN], desc[MAX_DESC_LEN];
-            uint64_t file_size = 0;
-            if (read_header_and_meta(fd, &hdr, name, ver, desc, &file_size) != 0) {
+            if (is_local_target(p)) {
+                int fd = open(p, O_RDONLY);
+                if (fd < 0) {
+                    fprintf(stderr, "oep: cannot open '%s'\n", p);
+                    rc = 1;
+                    break;
+                }
+                oep_hdr_t hdr;
+                char name[MAX_NAME_LEN], ver[MAX_VER_LEN], desc[MAX_DESC_LEN];
+                uint64_t file_size = 0;
+                if (read_header_and_meta(fd, &hdr, name, ver, desc, &file_size) != 0) {
+                    close(fd);
+                    fprintf(stderr, "oep: invalid package '%s'\n", p);
+                    rc = 1;
+                    break;
+                }
                 close(fd);
-                fprintf(stderr, "oep: invalid package '%s'\n", p);
-                rc = 1;
-                break;
+                printf("PLAN|%s|%s|%llu|install\n", p, ver, (unsigned long long)file_size);
+            } else {
+                char ver[MAX_VER_LEN], url[MAX_URL_LEN];
+                uint64_t sz = 0, h = 0;
+                if (lookup_index(p, ver, &sz, &h, url) != 0) {
+                    fprintf(stderr, "oep: package '%s' not found in oep-index\n", p);
+                    rc = 1;
+                    break;
+                }
+                printf("PLAN|%s|%s|%llu|install\n", p, ver, (unsigned long long)sz);
             }
-            close(fd);
-            printf("PLAN|%s|%s|%llu|install\n", p, ver, (unsigned long long)file_size);
         }
         if (!nl) break;
         p = nl + 1;
@@ -708,10 +1186,11 @@ int main(int argc, char **argv) {
             puts("p");
             puts("name=oep");
             puts("ext=.oep");
-            puts("ver=1.0");
-            puts("desc=Native ONNTE binary package format (OEP1)");
+            puts("ver=1.1");
+            puts("desc=Native ONNTE binary package format (OEP1) with mirror sync");
             return 0;
         }
+        if (strcmp(action, "update") == 0) return do_update();
         if (strcmp(action, "resolve") == 0) return do_resolve();
         if (strcmp(action, "install") == 0) {
             const char *target = getenv("NNT_TARGET");
@@ -721,13 +1200,12 @@ int main(int argc, char **argv) {
                 return 1;
             }
             char ver[MAX_VER_LEN] = "0";
-            if (do_unpack_cmd(target, stage, 1, ver) != 0) return 1;
+            if (do_install_target(target, stage, ver) != 0) return 1;
             printf("META ver=%s\n", ver);
             emit_prog(100, "done");
             return 0;
         }
-        if (strcmp(action, "build") == 0) return 2;
-        if (strcmp(action, "update") == 0 || strcmp(action, "outdated") == 0) return 2;
+        if (strcmp(action, "build") == 0 || strcmp(action, "outdated") == 0) return 2;
         fprintf(stderr, "oep: unsupported action '%s'\n", action);
         return 1;
     }
@@ -739,12 +1217,16 @@ int main(int argc, char **argv) {
         return do_inspect(argv[2]);
     }
     if (argc == 4 && strcmp(argv[1], "unpack") == 0) {
-        return do_unpack_cmd(argv[2], argv[3], 0, NULL);
+        return do_unpack_cmd(argv[2], argv[3], 0, NULL, 0, 0);
+    }
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "index") == 0) {
+        return do_index(argv[2], argc == 4 ? argv[3] : "");
     }
 
     fputs("usage:\n", stderr);
     fputs("  oep pack <src_dir> <out.oep> <name> <ver> [desc]\n", stderr);
     fputs("  oep inspect <file.oep>\n", stderr);
     fputs("  oep unpack <file.oep> <dst_dir>\n", stderr);
+    fputs("  oep index <pkgs_dir> [base_url]\n", stderr);
     return 1;
 }
