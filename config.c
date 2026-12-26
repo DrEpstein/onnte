@@ -12,8 +12,8 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define MAX_VAL_LEN  256
-#define LINE_MAX_LEN 1024
+#define MAX_VAL_LEN  1024
+#define LINE_MAX_LEN 2048
 
 enum {
     K_NONE = 0,
@@ -352,7 +352,11 @@ static void load_config(void) {
     char line[LINE_MAX_LEN];
     while (fgets(line, sizeof(line), fp)) {
         trim_nl(line);
-        if (!line[0] || line[0] == '#') continue;
+        if (!line[0]) continue;
+        if (line[0] == '#') {
+            push_extra(line);
+            continue;
+        }
         char *eq = strchr(line, '=');
         if (!eq) {
             push_extra(line);
@@ -655,6 +659,8 @@ int main(void) {
             render();
             continue;
         }
+
+        if (k != 'q' && k != K_ESC) g_warn_quit = 0;
 
         if (k == K_UP || k == 'k') {
             move_sel(-1);
