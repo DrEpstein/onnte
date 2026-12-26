@@ -1,4 +1,5 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
+#include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -10,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -415,13 +417,14 @@ static void ht_grow(void) {
     g_ht_cap = ncap;
 }
 
-static int pkg_find_or_add(const char *name) {
+static int pkg_find_or_add(const char *name, const char *src) {
     if (!g_ht || (g_npkgs + 1) * 10 >= g_ht_cap * 6) ht_grow();
     if (!g_ht) return -1;
     size_t pos = (size_t)(fnv_str(name) & (g_ht_cap - 1));
     while (g_ht[pos] != -1) {
         int idx = g_ht[pos];
-        if (strcmp(g_pkgs[idx].name, name) == 0) return idx;
+        const char *have = g_pkgs[idx].source;
+        if (strcmp(g_pkgs[idx].name, name) == 0 && (!have || !have[0] || strcmp(have, src) == 0)) return idx;
         pos = (pos + 1) & (g_ht_cap - 1);
     }
     if (g_npkgs == g_cap_pkgs) {
@@ -434,6 +437,7 @@ static int pkg_find_or_add(const char *name) {
     int idx = (int)g_npkgs++;
     memset(&g_pkgs[idx], 0, sizeof(pkg_t));
     g_pkgs[idx].name = strdup(name);
+    g_pkgs[idx].source = strdup(src);
     g_ht[pos] = idx;
     return idx;
 }
@@ -450,48 +454,61 @@ static void load_installed_pkgs(void) {
     while (fgets(line, sizeof(line), fp)) {
         trim_nl(line);
         if (!line[0]) continue;
-        char *p1 = line;
-        char *p2 = strchr(p1, '|');
-        char *action = "";
-        char *ver = "0";
-        if (p2) {
-            *p2++ = '\0';
-            action = p2;
-            char *p3 = strchr(p2, '|');
-            if (p3) {
-                *p3++ = '\0';
-                char *p4 = strchr(p3, '|');
-                if (p4) {
-                    *p4++ = '\0';
-                    ver = p4;
-                }
-            }
+        char *f[5] = { line, "", "", "0", "" };
+        char *p = line;
+        for (int i = 1; i < 5 && (p = strchr(p, '|')) != NULL; i++) {
+            *p++ = '\0';
+            f[i] = p;
         }
-        int idx = pkg_find_or_add(p1);
+        int idx = pkg_find_or_add(f[0], f[4]);
         if (idx < 0) continue;
         if (!g_pkgs[idx].installed) g_inst_count++;
         g_pkgs[idx].installed = 1;
-        replace_str(&g_pkgs[idx].inst_ver, ver);
-        replace_str(&g_pkgs[idx].source, action[0] ? action : "local");
+        replace_str(&g_pkgs[idx].inst_ver, f[3]);
     }
     fclose(fp);
 }
 
 static void flush_avail(const char *name, const char *ver, long long sz, const char *src, const char *desc) {
     if (!name || !name[0]) return;
-    int idx = pkg_find_or_add(name);
+    int idx = pkg_find_or_add(name, src);
     if (idx < 0) return;
     if (!g_pkgs[idx].available) g_avail_count++;
     g_pkgs[idx].available = 1;
+    if (!g_pkgs[idx].source || !g_pkgs[idx].source[0]) replace_str(&g_pkgs[idx].source, src);
+    if (g_pkgs[idx].avail_ver && strverscmp(ver, g_pkgs[idx].avail_ver) < 0) return;
     replace_str(&g_pkgs[idx].avail_ver, ver && ver[0] ? ver : "0");
     if (sz > 0) g_pkgs[idx].size = sz;
-    if (!g_pkgs[idx].installed) replace_str(&g_pkgs[idx].source, src);
     if (desc && desc[0]) replace_str(&g_pkgs[idx].desc, desc);
 }
 
-static void load_apt_index(void) {
-    char path[PATH_MAX];
-    if (join_path(path, sizeof(path), g_cache_dir, "apt-Packages") != 0) return;
+static const char *field(const char *line, const char *key) {
+    size_t n = strlen(key);
+    if (strncasecmp(line, key, n) != 0 || line[n] != ':') return NULL;
+    line += n + 1;
+    while (*line == ' ') line++;
+    return line;
+}
+
+static void split_cpv(const char *cpv, char *name, size_t nsz, char *ver, size_t vsz) {
+    const char *slash = strrchr(cpv, '/');
+    const char *base = slash ? slash + 1 : cpv;
+    const char *cut = NULL;
+    for (const char *p = base; *p; p++) {
+        if (*p != '-' || !isdigit((unsigned char)p[1])) continue;
+        const char *q = p + 1;
+        while (isdigit((unsigned char)*q) || *q == '.') q++;
+        if (islower((unsigned char)*q)) q++;
+        if (!*q || *q == '_' || *q == '-') {
+            cut = p;
+            break;
+        }
+    }
+    snprintf(name, nsz, "%.*s", cut ? (int)(cut - base) : (int)strlen(base), base);
+    copy_str(ver, vsz, cut ? cut + 1 : "0");
+}
+
+static void load_index(const char *path, const char *src) {
     FILE *fp = fopen(path, "r");
     if (!fp) return;
     char line[LINE_MAX_LEN];
@@ -499,63 +516,38 @@ static void load_apt_index(void) {
     long long sz = 0;
     while (fgets(line, sizeof(line), fp)) {
         trim_nl(line);
+        const char *v;
         if (!line[0]) {
-            flush_avail(name, ver, sz, "apt", desc);
+            flush_avail(name, ver, sz, src, desc);
             name[0] = ver[0] = desc[0] = '\0';
             sz = 0;
-            continue;
-        }
-        if (strncmp(line, "Package: ", 9) == 0) copy_str(name, sizeof(name), line + 9);
-        else if (strncmp(line, "Version: ", 9) == 0) copy_str(ver, sizeof(ver), line + 9);
-        else if (strncmp(line, "Size: ", 6) == 0) sz = strtoll(line + 6, NULL, 10);
-        else if (strncmp(line, "Description: ", 13) == 0) copy_str(desc, sizeof(desc), line + 13);
+        } else if ((v = field(line, "CPV"))) split_cpv(v, name, sizeof(name), ver, sizeof(ver));
+        else if ((v = field(line, "Package")) || (v = field(line, "Name"))) copy_str(name, sizeof(name), v);
+        else if ((v = field(line, "Version"))) copy_str(ver, sizeof(ver), v);
+        else if ((v = field(line, "Size"))) sz = strtoll(v, NULL, 10);
+        else if ((v = field(line, "Description")) || (v = field(line, "Summary")) || (v = field(line, "DESC")))
+            copy_str(desc, sizeof(desc), v);
     }
-    flush_avail(name, ver, sz, "apt", desc);
+    flush_avail(name, ver, sz, src, desc);
     fclose(fp);
 }
 
-static void load_gentoo_index(void) {
-    char path[PATH_MAX];
-    if (join_path(path, sizeof(path), g_cache_dir, "gentoo-Packages") != 0) return;
-    FILE *fp = fopen(path, "r");
-    if (!fp) return;
-    char line[LINE_MAX_LEN];
-    char name[128] = "", ver[128] = "", desc[256] = "";
-    long long sz = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        trim_nl(line);
-        if (!line[0]) {
-            flush_avail(name, ver, sz, "gentoo", desc);
-            name[0] = ver[0] = desc[0] = '\0';
-            sz = 0;
-            continue;
+static void load_indexes(void) {
+    static const char suffix[] = "-Packages";
+    struct dirent **list = NULL;
+    int n = scandir(g_cache_dir, &list, NULL, alphasort);
+    for (int i = 0; i < n; i++) {
+        size_t len = strlen(list[i]->d_name);
+        size_t sl = sizeof(suffix) - 1;
+        char path[PATH_MAX], src[64];
+        if (len > sl && strcmp(list[i]->d_name + len - sl, suffix) == 0 &&
+            join_path(path, sizeof(path), g_cache_dir, list[i]->d_name) == 0) {
+            snprintf(src, sizeof(src), "%.*s", (int)(len - sl), list[i]->d_name);
+            load_index(path, src);
         }
-        if (strncmp(line, "CPV: ", 5) == 0) {
-            const char *cpv = line + 5;
-            const char *slash = strrchr(cpv, '/');
-            const char *base = slash ? slash + 1 : cpv;
-            const char *split = NULL;
-            for (const char *p = base; *p; p++) {
-                if (*p == '-' && isdigit((unsigned char)p[1])) {
-                    split = p;
-                    break;
-                }
-            }
-            if (split) {
-                size_t nl = (size_t)(split - base);
-                if (nl >= sizeof(name)) nl = sizeof(name) - 1;
-                memcpy(name, base, nl);
-                name[nl] = '\0';
-                copy_str(ver, sizeof(ver), split + 1);
-            } else {
-                copy_str(name, sizeof(name), base);
-                copy_str(ver, sizeof(ver), "0");
-            }
-        } else if (strncmp(line, "SIZE: ", 6) == 0) sz = strtoll(line + 6, NULL, 10);
-        else if (strncmp(line, "DESC: ", 6) == 0) copy_str(desc, sizeof(desc), line + 6);
+        free(list[i]);
     }
-    flush_avail(name, ver, sz, "gentoo", desc);
-    fclose(fp);
+    free(list);
 }
 
 static int cmp_pkg(const void *a, const void *b) {
@@ -688,8 +680,7 @@ static void clamp_sel(void) {
 static void load_all(void) {
     free_pkgs();
     load_installed_pkgs();
-    load_apt_index();
-    load_gentoo_index();
+    load_indexes();
     free(g_ht);
     g_ht = NULL;
     g_ht_cap = 0;
@@ -712,8 +703,10 @@ static void run_external(char *const argv[], const char *env_action, int wait_en
         fflush(stdout);
     }
 
+    void (*old_int)(int) = signal(SIGINT, SIG_IGN);
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
         if (env_action && env_action[0]) setenv("NNT_ACTION", env_action, 1);
         execvp(argv[0], argv);
         perror(argv[0]);
@@ -724,6 +717,7 @@ static void run_external(char *const argv[], const char *env_action, int wait_en
     if (pid > 0 && waitpid(pid, &status, 0) >= 0) {
         rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
+    signal(SIGINT, old_int);
 
     if (wait_enter) {
         printf("\n[exit %d] Press Enter to return...", rc);
@@ -735,6 +729,20 @@ static void run_external(char *const argv[], const char *env_action, int wait_en
     enable_raw();
     load_all();
     snprintf(g_status, sizeof(g_status), "command finished (exit %d)", rc);
+}
+
+static void pkg_cmd(const pkg_t *p, char *op) {
+    char spec[256];
+    copy_str(spec, sizeof(spec), p->name);
+    int add = op[0] == '+';
+    for (size_t i = 0; add && i < g_nmod; i++) {
+        if (g_mods[i].type == 'p' && p->source && strcmp(g_mods[i].name, p->source) == 0) {
+            snprintf(spec, sizeof(spec), "%s:%s", p->source, p->name);
+            break;
+        }
+    }
+    char *argv[] = { "nnt", spec, op, NULL };
+    run_external(argv, NULL, 1);
 }
 
 static void open_config_module(void) {
@@ -1145,8 +1153,7 @@ int main(void) {
             } else if (total > 0) {
                 pkg_t *p = &g_pkgs[g_filt[g_sel[TAB_PKGS]]];
                 if (k == K_ENTER || k == '+' || k == 'i') {
-                    char *argv[] = { "nnt", p->name, "+", NULL };
-                    run_external(argv, NULL, 1);
+                    pkg_cmd(p, "+");
                 } else if (k == '-' || k == 'd') {
                     if (p->installed) {
                         char *argv[] = { "nnt", p->name, "-", NULL };
@@ -1158,8 +1165,7 @@ int main(void) {
                     char *argv[] = { "nnt", p->name, "=", NULL };
                     run_external(argv, NULL, 1);
                 } else if (k == 'b') {
-                    char *argv[] = { "nnt", p->name, "+build", NULL };
-                    run_external(argv, NULL, 1);
+                    pkg_cmd(p, "+build");
                 }
             }
         } else if (g_tab == TAB_MIRRORS) {
